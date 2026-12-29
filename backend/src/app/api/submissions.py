@@ -1,6 +1,11 @@
 import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.security import HTTPAuthorizationCredentials
+from app.core.deps import security
+from fastapi.responses import FileResponse
+from app.services.ysm import is_ysm_survey, model_attachment
+from app.services.mod_client import verify_model_reviewer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -55,6 +60,7 @@ async def run_cleanup(
 
 @router.get("/stats/overview", response_model=ApiResponse)
 async def get_stats(
+    ysm: Optional[bool] = Query(None, description="独立 YSM 审核队列"),
     category: Optional[str] = Query(None, description="按栏目过滤(审核页传 whitelist 只统计白名单卷)"),
     review_required: Optional[bool] = Query(None, description="按是否需人工审核过滤(审核页统计传 true)"),
     db: AsyncSession = Depends(get_db),
@@ -66,13 +72,13 @@ async def get_stats(
     面板上的待审计数与列表口径就对不上; review_required 是按"要不要人审"直接圈队列的口径。
     """
     _, pending_count = await SubmissionService.get_submissions(
-        db, 1, 1, "pending", category=category, review_required=review_required
+        db, 1, 1, "pending", category=category, review_required=review_required, ysm=ysm
     )
     _, approved_count = await SubmissionService.get_submissions(
-        db, 1, 1, "approved", category=category, review_required=review_required
+        db, 1, 1, "approved", category=category, review_required=review_required, ysm=ysm
     )
     _, rejected_count = await SubmissionService.get_submissions(
-        db, 1, 1, "rejected", category=category, review_required=review_required
+        db, 1, 1, "rejected", category=category, review_required=review_required, ysm=ysm
     )
 
     return ApiResponse(
@@ -92,6 +98,7 @@ async def get_submissions(
     size: int = Query(20, ge=1, le=100),
     status: Optional[str] = Query(None, pattern="^(pending|approved|rejected)$"),
     survey_id: Optional[int] = None,
+    ysm: Optional[bool] = Query(None, description="独立 YSM 审核队列"),
     player_name: Optional[str] = None,
     category: Optional[str] = Query(None, description="按栏目过滤: whitelist=审核队列 / collection=收集表结果"),
     review_required: Optional[bool] = Query(None, description="按是否需人工审核过滤(审核队列传 true)"),
@@ -104,7 +111,7 @@ async def get_submissions(
     这类卷的 pending 提交会被栏目过滤挡在审核页外, 玩家永远等不到人审。
     """
     submissions, total = await SubmissionService.get_submissions(
-        db, page, size, status, survey_id, player_name, category, review_required
+        db, page, size, status, survey_id, player_name, category, review_required, ysm=ysm
     )
 
     items = []
@@ -112,6 +119,7 @@ async def get_submissions(
         items.append({
             "id": sub.id,
             "survey_id": sub.survey_id,
+            "survey_publish_ysm": is_ysm_survey(sub.survey),
             "survey_title": sub.survey.title if sub.survey else "",
             # 批量审核要据此决定是否加白: 只有详情下发会让面板对着列表勾选时无从判断,
             # 把关掉加白动作的卷也一并写进 MC 白名单 (列表查询已 selectinload survey, 不会 N+1)
@@ -141,6 +149,7 @@ async def _apply_review(
     submission_id: int,
     data: SubmissionReview,
     user: CurrentUser,
+    token: str = "",
 ):
     """单条审核的全部副作用: 落审核状态 + 记活动日志 + 入队审核群通知。
 
@@ -156,7 +165,7 @@ async def _apply_review(
         raise HTTPException(status_code=400, detail="该提交已被审核")
 
     player_name = submission.player_name
-    submission = await SubmissionService.review_submission(db, submission, data, user.id)
+    submission = await SubmissionService.review_submission(db, submission, data, user.id, token)
 
     # 记录活动日志
     await ActivityService.log_review(
@@ -185,6 +194,7 @@ async def _apply_review(
 @router.patch("/bulk-review", response_model=ApiResponse)
 async def bulk_review_submissions(
     data: BulkReviewRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
@@ -198,7 +208,7 @@ async def bulk_review_submissions(
     results = []
     for submission_id in data.ids:
         try:
-            await _apply_review(db, submission_id, review, user)
+            await _apply_review(db, submission_id, review, user, credentials.credentials)
         except HTTPException as exc:
             # "已被审核"/"不存在"是批量场景的正常结果(别人刚审过、列表不新鲜),
             # 逐条记原因继续, 不能让一条把其余几十条一起废掉
@@ -221,6 +231,25 @@ async def bulk_review_submissions(
             "results": results,
         }
     )
+
+
+@router.get("/{submission_id}/models/{stored_name}", response_class=FileResponse)
+async def download_model(
+    submission_id: int,
+    stored_name: str,
+    user: CurrentUser = Depends(get_current_user),
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+):
+    """审核员下载答卷原件。下载不标记审核，不触发模型解析或发布。"""
+    await verify_model_reviewer(credentials.credentials, user.id)
+    submission = await SubmissionService.get_submission_by_id(db, submission_id)
+    if submission is None:
+        raise HTTPException(404, "未找到该模型附件")
+    path, upload = await model_attachment(db, submission, stored_name)
+    return FileResponse(path, media_type="application/octet-stream", filename=upload.filename,
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                                 "Content-Security-Policy": "default-src 'none'; sandbox"})
 
 
 @router.get("/{submission_id}", response_model=ApiResponse)
@@ -257,6 +286,7 @@ async def get_submission(
         data={
             "id": submission.id,
             "survey_id": submission.survey_id,
+            "survey_publish_ysm": is_ysm_survey(submission.survey),
             "survey_title": submission.survey.title if submission.survey else "",
             # 场景动作: 面板据此决定通过时是否加白 (收集表不加白)
             "survey_category": submission.survey.category if submission.survey else "whitelist",
@@ -281,11 +311,12 @@ async def get_submission(
 async def review_submission(
     submission_id: int,
     data: SubmissionReview,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ):
     """审核提交"""
-    submission = await _apply_review(db, submission_id, data, user)
+    submission = await _apply_review(db, submission_id, data, user, credentials.credentials)
 
     return ApiResponse(
         success=True,

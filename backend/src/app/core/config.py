@@ -27,6 +27,8 @@ class ModSettings(BaseSettings):
     api_base: str = ""
     # mod 的 API Token (对应 mod 配置 api-token), 作 X-API-Key 头发送。
     api_key: str = ""
+    # 绑定不可由玩家指定的问卷识别码，避免复制或重名的普通问卷触发发布。
+    ysm_survey_code: str = ""
 
 
 class InternalSettings(BaseSettings):

@@ -65,6 +65,11 @@ class CleanupService:
         )
         result = await db.execute(query)
         submissions = result.scalars().all()
+        # 不能根据其他答卷中自报的文件地址删除已经归属某份投稿的模型。
+        owners = dict((await db.execute(
+            select(UploadedFile.stored_name, UploadedFile.submission_id)
+            .where(UploadedFile.stored_name.ilike("%.ysm"))
+        )).all())
 
         for submission in submissions:
             submission_touched = False
@@ -83,6 +88,10 @@ class CleanupService:
 
                     for url in attachment_urls(content, key):
                         file_path = upload_dir / url.rsplit("/", 1)[-1]
+                        if file_path.name in owners and owners[file_path.name] != submission.id:
+                            continue
+                        if file_path.is_symlink():
+                            continue
                         if file_path.exists():
                             try:
                                 file_size = file_path.stat().st_size
@@ -113,7 +122,10 @@ class CleanupService:
         
         for uploaded_file in uploaded_files:
             # 如果文件还存在，也删除
-            file_path = Path(uploaded_file.file_path)
+            file_path = upload_dir / uploaded_file.stored_name
+            if (file_path.is_symlink() or file_path.resolve().parent != upload_dir.resolve()
+                    or file_path.resolve() != Path(uploaded_file.file_path).resolve()):
+                continue
             if file_path.exists():
                 try:
                     file_size = file_path.stat().st_size

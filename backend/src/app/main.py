@@ -18,6 +18,18 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+class PublicUploads(StaticFiles):
+    """原始模型只通过答卷的受保护下载接口读取，旧上传地址也适用。"""
+
+    async def get_response(self, path, scope):
+        if Path(path).name.rstrip(" .").lower().endswith(".ysm"):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        response = await super().get_response(path, scope)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        return response
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
@@ -78,7 +90,7 @@ def create_app() -> FastAPI:
     # 静态文件（上传的图片）
     upload_path = Path(settings.upload.path)
     upload_path.mkdir(parents=True, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=str(upload_path)), name="uploads")
+    app.mount("/uploads", PublicUploads(directory=str(upload_path)), name="uploads")
     
     # 注册路由
     app.include_router(router)
@@ -86,18 +98,9 @@ def create_app() -> FastAPI:
     # 请求验证错误处理器 - 记录详细的验证错误
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
-        # 记录详细错误信息
-        logger.error(f"[ValidationError] URL: {request.url}")
-        logger.error(f"[ValidationError] Method: {request.method}")
-        logger.error(f"[ValidationError] Errors: {exc.errors()}")
-        
-        # 尝试记录请求体（如果可能）
-        try:
-            body = await request.body()
-            if len(body) < 2000:  # 只记录小于 2KB 的请求体
-                logger.error(f"[ValidationError] Body: {body.decode('utf-8', errors='ignore')[:500]}")
-        except Exception:
-            pass
+        # 不回读或记录上传正文、令牌和玩家填答内容。
+        logger.warning("Validation failed: %s %s (%d errors)", request.method,
+                       request.scope.get("route"), len(exc.errors()))
         
         # 返回更友好的错误信息
         error_messages = []

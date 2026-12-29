@@ -26,6 +26,8 @@ mod:
   api_base: ""
   # mod 的 API Token (对应 Java 端 config.yml 的 api-token), 作 X-API-Key 头发送
   api_key: ""
+  # 仅绑定此识别码的独立收集表在管理员通过后发布模型。留空关闭。
+  ysm_survey_code: ""
 
 # 内部接口鉴权 (供 NapCat 插件调用: 查过审 QQ、轮询审核群通知队列)
 internal:

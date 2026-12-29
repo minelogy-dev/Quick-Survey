@@ -1,4 +1,6 @@
 import uuid
+import re
+import unicodedata
 import aiofiles
 from pathlib import Path
 from typing import Optional
@@ -8,6 +10,22 @@ from fastapi import UploadFile, HTTPException, status
 
 from app.core.config import get_settings
 from app.models import UploadedFile
+
+
+def check_model_name(name: str) -> None:
+    # 与 AccessHub 的模型名约束保持一致，兼容 Windows 客户端和 Linux 服务端。
+    if (not name.lower().endswith(".ysm") or name.startswith(".") or ".." in name
+            or name != name.strip() or len(name.encode("utf-8")) > 180
+            or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])\.", name)
+            or any(c in '\\/:*?"<>|' or unicodedata.category(c) in {"Cc", "Cf"} for c in name)):
+        raise HTTPException(400, "需要安全的 .ysm 文件名")
+
+
+def check_model_header(data: bytes) -> None:
+    # 对齐上游 LegacyContainerHeader 的类型提示。完整加载仍交由隔离进程内的官方运行库。
+    if len(data) < 16 or not data.startswith((b"YSGP\x00\x00\x00\x01", b"YSGP\x00\x00\x00\x02",
+                                             b"\xef\xbb\xbfYSGP")):
+        raise HTTPException(422, "无法识别 YSM 文件头，请核对文件和版本")
 
 
 class FileService:
@@ -25,7 +43,7 @@ class FileService:
     def generate_filename(original_name: str) -> str:
         """生成唯一文件名"""
         ext = Path(original_name).suffix.lower()
-        unique_id = uuid.uuid4().hex[:16]
+        unique_id = uuid.uuid4().hex
         timestamp = datetime.now().strftime("%Y%m%d")
         return f"{timestamp}_{unique_id}{ext}"
     
@@ -46,18 +64,20 @@ class FileService:
                 detail=f"不支持的文件类型: {file.content_type}"
             )
         
-        # 读取文件内容
-        content = await file.read()
-        file_size = len(content)
-        
-        # 验证文件大小
-        if file_size > settings.upload.max_size_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"文件大小超过限制: {settings.upload.max_size_mb}MB"
-            )
-        
-        return await cls._persist(db, file, content, "upload.jpg", submission_id)
+        # 图片入口不能根据上传者声明的 MIME 保存其他后缀的文件。
+        formats = {
+            "image/jpeg": ((".jpg", ".jpeg"), (b"\xff\xd8\xff",)),
+            "image/png": ((".png",), (b"\x89PNG\r\n\x1a\n",)),
+            "image/gif": ((".gif",), (b"GIF87a", b"GIF89a")),
+            "image/webp": ((".webp",), (b"RIFF",)),
+        }
+        extensions, headers = formats.get(file.content_type, ((), ()))
+        if Path(file.filename or "").suffix.lower() not in extensions:
+            raise HTTPException(400, "图片扩展名与类型不符")
+        content = await file.read(16)
+        if not content.startswith(headers) or (file.content_type == "image/webp" and content[8:12] != b"WEBP"):
+            raise HTTPException(400, "图片格式不正确")
+        return await cls._persist(db, file, settings.upload.max_size_bytes, submission_id)
 
     @classmethod
     async def save_attachment(
@@ -81,50 +101,60 @@ class FileService:
                 detail=f"不支持的文件格式, 仅接受 {' / '.join(allowed)}",
             )
 
-        content = await file.read()
-        file_size = len(content)
-
-        if file_size > settings.upload.max_file_size_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"文件大小超过限制: {settings.upload.max_file_size_mb}MB",
-            )
-        if file_size == 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="上传的文件是空的",
-            )
-
-        return await cls._persist(db, file, content, "upload.bin", submission_id)
+        limit = settings.upload.max_file_size_bytes
+        if ext == ".ysm":
+            check_model_name(file.filename)
+            limit = min(limit, 50 * 1024 * 1024)
+        if file.size is not None and file.size > limit:
+            raise HTTPException(413, "文件大小超过限制")
+        if ext == ".ysm":
+            check_model_header(await file.read(16))
+        return await cls._persist(db, file, limit, submission_id)
 
     @classmethod
     async def _persist(
         cls,
         db: AsyncSession,
         file: UploadFile,
-        content: bytes,
-        fallback_name: str,
+        limit: int,
         submission_id: Optional[int],
     ) -> UploadedFile:
         """落盘 + 建记录。图片与附件的差异只在前面的准入校验, 存储这一段必须共用。"""
-        stored_name = cls.generate_filename(file.filename or fallback_name)
+        if not file.filename or len(file.filename) > 255:
+            raise HTTPException(400, "文件名无效")
+        if file.size is not None and file.size > limit:
+            raise HTTPException(413, "文件大小超过限制")
+        await file.seek(0)
+        stored_name = cls.generate_filename(file.filename)
         upload_dir = cls.get_upload_dir()
         file_path = upload_dir / stored_name
 
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(content)
-
         uploaded_file = UploadedFile(
-            filename=file.filename or fallback_name,
+            filename=file.filename,
             stored_name=stored_name,
             file_path=str(file_path),
-            file_size=len(content),
+            file_size=0,
             mime_type=file.content_type or "application/octet-stream",
             submission_id=submission_id,
         )
 
-        db.add(uploaded_file)
-        await db.commit()
+        created = False
+        try:
+            async with aiofiles.open(file_path, "xb") as f:
+                created = True
+                while chunk := await file.read(1024 * 1024):
+                    uploaded_file.file_size += len(chunk)
+                    if uploaded_file.file_size > limit:
+                        raise HTTPException(413, "文件大小超过限制")
+                    await f.write(chunk)
+                if not uploaded_file.file_size:
+                    raise HTTPException(400, "上传的文件是空的")
+            db.add(uploaded_file)
+            await db.commit()
+        except BaseException:
+            if created:
+                file_path.unlink(missing_ok=True)
+            raise
         await db.refresh(uploaded_file)
 
         return uploaded_file

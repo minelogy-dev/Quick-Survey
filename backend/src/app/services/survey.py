@@ -5,12 +5,15 @@ import random
 from copy import deepcopy
 from typing import Optional
 from datetime import datetime, timezone
-from sqlalchemy import select, func, delete, String, and_, inspect as sa_inspect
+from sqlalchemy import select, func, delete, update, String, and_, inspect as sa_inspect
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from starlette.concurrency import run_in_threadpool
 
 from app.core.timefmt import iso_utc
+from app.core.config import get_settings
+from app.services.ysm import bind_models, is_ysm_survey, publish_submission
 from app.models import Survey, Question, Submission, Answer
 from app.schemas import (
     SurveyCreate, SurveyUpdate, QuestionCreate, QuestionUpdate,
@@ -415,6 +418,13 @@ class SurveyService:
     ) -> Survey:
         """更新问卷"""
         update_data = data.model_dump(exclude_unset=True)
+        if is_ysm_survey(survey) and (
+            update_data.get("category", survey.category) != "collection"
+            or update_data.get("review_required", survey.review_required) is not True
+            or update_data.get("action_add_whitelist", survey.action_add_whitelist)
+            or update_data.get("action_issue_code", survey.action_issue_code)
+        ):
+            raise HTTPException(409, "YSM 投稿必须使用人工审核的收集表，不能启用加白或发码")
 
         # access_password 是写入型的非列字段: 明文永远不落库, 也不能 setattr 到 Survey 上。
         # 非空串=设为新口令; 显式传空串/None=清除口令; 整个键不传=保持原样(面板不必回填口令)。
@@ -612,6 +622,7 @@ class SubmissionService:
         """创建提交。player_name/qq 由调用方 (public.submit) 按题目 role 抽取后传入。"""
         submission = Submission(
             survey_id=survey.id,
+            answers=[],
             player_name=player_name or data.player_name,
             qq=qq,
             ip_address=ip_address,
@@ -631,7 +642,13 @@ class SubmissionService:
             submission.answers.append(answer)
         
         db.add(submission)
-        await db.commit()
+        try:
+            await db.flush()
+            await bind_models(db, submission, survey)
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
         await db.refresh(submission)
         return submission
     
@@ -677,6 +694,7 @@ class SubmissionService:
         player_name: Optional[str] = None,
         category: Optional[str] = None,
         review_required: Optional[bool] = None,
+        ysm: Optional[bool] = None,
     ) -> tuple[list[Submission], int]:
         """获取提交列表。
 
@@ -689,9 +707,17 @@ class SubmissionService:
         count_query = select(func.count(Submission.id))
 
         # 两个过滤都读 surveys 列, 只联一次表: 分别 join 会被 SQLAlchemy 判成重复的 FROM 目标
-        if category or review_required is not None:
+        if category or review_required is not None or ysm is not None:
             query = query.join(Survey, Submission.survey_id == Survey.id)
             count_query = count_query.join(Survey, Submission.survey_id == Survey.id)
+
+        if ysm is not None:
+            code = get_settings().mod.ysm_survey_code
+            if ysm and not code:
+                return [], 0
+            predicate = Survey.code == code if ysm else Survey.code != code
+            query = query.where(predicate)
+            count_query = count_query.where(predicate)
 
         if category:
             query = query.where(Survey.category == category)
@@ -743,8 +769,27 @@ class SubmissionService:
         submission: Submission,
         data: SubmissionReview,
         reviewed_by: int,
+        admin_token: str = "",
     ) -> Submission:
         """审核提交"""
+        if is_ysm_survey(submission.survey):
+            # 条件更新锁住同一笔审核。MOD 接受前不提交，失败或并发审核不会写出假通过。
+            try:
+                claimed = await db.execute(
+                    update(Submission).where(Submission.id == submission.id, Submission.status == "pending")
+                    .values(status=data.status, review_note=data.review_note, reviewed_by=reviewed_by,
+                            reviewed_at=datetime.now(timezone.utc))
+                )
+                if claimed.rowcount != 1:
+                    raise HTTPException(409, "该提交已被其他管理员审核")
+                if data.status == "approved":
+                    await publish_submission(db, submission, admin_token)
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+            await db.refresh(submission)
+            return submission
         submission.status = data.status
         submission.review_note = data.review_note
         submission.reviewed_by = reviewed_by
